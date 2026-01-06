@@ -1,0 +1,651 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { 
+  LayoutDashboard, 
+  PackagePlus, 
+  PackageMinus, 
+  ScrollText, 
+  Settings, 
+  Search, 
+  Plus, 
+  ArrowUpRight, 
+  ArrowDownRight, 
+  Download, 
+  Printer, 
+  QrCode, 
+  AlertTriangle,
+  Menu,
+  X,
+  Bluetooth,
+  FileSpreadsheet,
+  Moon,
+  Sun,
+  Edit2,
+  Trash2
+} from 'lucide-react';
+import { 
+  PieChart, 
+  Pie, 
+  Cell, 
+  ResponsiveContainer, 
+  Tooltip, 
+  Legend 
+} from 'recharts';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, onSnapshot, addDoc, updateDoc, deleteDoc, query } from 'firebase/firestore';
+
+// --- Konfigurasi Firebase ---
+const firebaseConfig = JSON.parse(__initial_auth_token ? "{}" : __firebase_config); // Fallback safe parsing
+const app = initializeApp(JSON.parse(__firebase_config));
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'invace-v1-cloud';
+
+// --- Konstanta ---
+const COLORS = ['#3B82F6', '#60A5FA', '#93C5FD', '#2563EB', '#1D4ED8', '#1E40AF', '#1E3A8A'];
+const CATEGORIES = [
+  "IT & elektronik", 
+  "fasilitas & utilitas bangunan", 
+  "keamanan & keselamatan", 
+  "furnitur & interior", 
+  "peralatan dapur & kebersihan", 
+  "kendaraan operasional", 
+  "ATK"
+];
+const THERMAL_NAMES = ["Dania", "Samsa", "Meilani"];
+
+const App = () => {
+  // --- State ---
+  const [user, setUser] = useState(null);
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [darkMode, setDarkMode] = useState(false);
+  
+  // Data State
+  const [inventory, setInventory] = useState([]);
+  const [outHistory, setOutHistory] = useState([]);
+  const [thermalHistory, setThermalHistory] = useState([]);
+  
+  // UI State
+  const [showInModal, setShowInModal] = useState(false);
+  const [showOutModal, setShowOutModal] = useState(false);
+  const [editItem, setEditItem] = useState(null);
+  const [selectedQrItem, setSelectedQrItem] = useState(null);
+  const [btConnected, setBtConnected] = useState(false);
+  
+  // Filter
+  const [filterCat, setFilterCat] = useState('all');
+  const [filterDate, setFilterDate] = useState('');
+
+  // --- Auth & Sinkronisasi Cloud (Rule 1 & 3) ---
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    const unsubscribeAuth = onAuthStateChanged(auth, setUser);
+    return () => unsubscribeAuth();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+
+    // Listener Realtime Firestore (Rule 2)
+    const unsubInv = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'), (snap) => {
+      setInventory(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (err) => console.error("Error Fetch Inventory:", err));
+
+    const unsubOut = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'outHistory'), (snap) => {
+      setOutHistory(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (err) => console.error("Error Fetch Outward:", err));
+
+    const unsubTherm = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'thermal'), (snap) => {
+      setThermalHistory(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (err) => console.error("Error Fetch Thermal:", err));
+
+    return () => { unsubInv(); unsubOut(); unsubTherm(); };
+  }, [user]);
+
+  // --- Helper Fungsi ---
+  const formatNumber = (num) => {
+    return new Intl.NumberFormat('id-ID').format(num);
+  };
+
+  const filteredInventory = useMemo(() => {
+    return inventory.filter(item => {
+      const matchCat = filterCat === 'all' || item.category === filterCat;
+      const matchDate = !filterDate || item.dateIn === filterDate;
+      return matchCat && matchDate;
+    });
+  }, [inventory, filterCat, filterDate]);
+
+  const chartData = useMemo(() => {
+    return CATEGORIES.map(cat => ({
+      name: cat,
+      value: inventory.filter(item => item.category === cat).reduce((acc, curr) => acc + curr.quantity, 0)
+    })).filter(d => d.value > 0);
+  }, [inventory]);
+
+  const lowStockItems = useMemo(() => {
+    return inventory.filter(item => item.quantity <= item.minStock);
+  }, [inventory]);
+
+  // --- Action Handlers ---
+  const handleSaveItem = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    const formData = new FormData(e.target);
+    const itemData = {
+      name: formData.get('name'),
+      category: formData.get('category'),
+      dateIn: formData.get('date'),
+      vendor: formData.get('vendor'),
+      quantity: parseInt(formData.get('qty')),
+      minStock: parseInt(formData.get('minStock')),
+      price: parseInt(formData.get('price')),
+      location: formData.get('location'),
+    };
+
+    if (editItem) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', editItem.id), itemData);
+      setEditItem(null);
+    } else {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'), itemData);
+    }
+    setShowInModal(false);
+  };
+
+  const handleDeleteItem = async (id) => {
+    if (window.confirm("Hapus data barang ini secara permanen dari cloud?")) {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', id));
+    }
+  };
+
+  const handleOutward = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    const formData = new FormData(e.target);
+    const itemName = formData.get('name');
+    const qtyOut = parseInt(formData.get('qty'));
+    const item = inventory.find(i => i.name === itemName);
+
+    if (item && item.quantity >= qtyOut) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', item.id), {
+        quantity: item.quantity - qtyOut
+      });
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'outHistory'), {
+        name: itemName,
+        category: item.category,
+        dateOut: formData.get('date'),
+        quantity: qtyOut,
+        recipient: formData.get('recipient'),
+        timestamp: Date.now()
+      });
+      setShowOutModal(false);
+    }
+  };
+
+  const handleAddThermal = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    const formData = new FormData(e.target);
+    const dateStr = formData.get('date');
+    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'thermal'), {
+      date: dateStr,
+      name: formData.get('name'),
+      qty: parseInt(formData.get('qty')),
+      month: new Date(dateStr).toLocaleString('id-ID', { month: 'long', year: 'numeric' })
+    });
+    e.target.reset();
+  };
+
+  // --- Excel Export (Format Rapi .xls) ---
+  const exportToExcel = (data, fileName) => {
+    if (data.length === 0) return;
+    const headers = Object.keys(data[0]);
+    let xml = `<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?>
+      <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+      <Styles>
+        <Style ss:ID="hdr"><Font ss:Bold="1"/><Interior ss:Color="#E1E7FF" ss:Pattern="Solid"/></Style>
+      </Styles>
+      <Worksheet ss:Name="Laporan"><Table>`;
+    
+    xml += '<Row>';
+    headers.forEach(h => xml += `<Cell ss:StyleID="hdr"><Data ss:Type="String">${h}</Data></Cell>`);
+    xml += '</Row>';
+    
+    data.forEach(row => {
+      xml += '<Row>';
+      Object.values(row).forEach(val => {
+        const type = typeof val === 'number' ? 'Number' : 'String';
+        xml += `<Cell><Data ss:Type="${type}">${val}</Data></Cell>`;
+      });
+      xml += '</Row>';
+    });
+    
+    xml += '</Table></Worksheet></Workbook>';
+    const blob = new Blob([xml], { type: "application/vnd.ms-excel" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${fileName}.xls`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // --- Komponen UI ---
+  const SidebarItem = ({ id, icon: Icon, label }) => (
+    <button
+      onClick={() => setActiveTab(id)}
+      className={`w-full flex items-center space-x-3 px-4 py-3.5 rounded-2xl transition-all duration-300 ${
+        activeTab === id 
+          ? 'bg-blue-600 text-white shadow-lg shadow-blue-200 dark:shadow-none' 
+          : 'text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800'
+      }`}
+    >
+      <Icon size={20} />
+      {sidebarOpen && <span className="font-semibold text-sm">{label}</span>}
+    </button>
+  );
+
+  return (
+    <div className={`${darkMode ? 'dark' : ''} font-['Poppins']`}>
+      <div className="flex h-screen bg-blue-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 overflow-hidden transition-colors duration-300">
+        
+        {/* Sidebar Navigasi */}
+        <aside className={`bg-white dark:bg-slate-900 h-full border-r border-blue-100 dark:border-slate-800 flex flex-col transition-all duration-300 ${sidebarOpen ? 'w-72' : 'w-24'}`}>
+          <div className="p-8 flex items-center justify-between">
+            {sidebarOpen && (
+              <div className="flex flex-col">
+                <span className="font-extrabold text-2xl text-blue-600 dark:text-blue-400 tracking-tighter">INVACE V.1</span>
+                <div className="flex items-center gap-1">
+                  <span className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse"></span>
+                  <span className="text-[9px] text-blue-300 font-bold uppercase tracking-widest">Cloud Database</span>
+                </div>
+              </div>
+            )}
+            <button onClick={() => setSidebarOpen(!sidebarOpen)} className="p-2 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-xl text-blue-400 transition-colors">
+              {sidebarOpen ? <X size={20}/> : <Menu size={20}/>}
+            </button>
+          </div>
+
+          <nav className="flex-1 px-6 space-y-3 mt-4">
+            <SidebarItem id="dashboard" icon={LayoutDashboard} label="Dashboard" />
+            <SidebarItem id="inward" icon={PackagePlus} label="Barang Masuk" />
+            <SidebarItem id="outward" icon={PackageMinus} label="Barang Keluar" />
+            <SidebarItem id="thermal" icon={ScrollText} label="Kertas Thermal" />
+            <SidebarItem id="connection" icon={Bluetooth} label="Koneksi Printer" />
+          </nav>
+        </aside>
+
+        {/* Area Konten Utama */}
+        <main className="flex-1 overflow-y-auto relative">
+          
+          {/* Top Bar / Header */}
+          <div className="sticky top-0 z-30 bg-blue-50/80 dark:bg-slate-950/80 backdrop-blur-md px-8 py-4 flex justify-between items-center border-b border-blue-100 dark:border-slate-800">
+            <div>
+               <h2 className="text-blue-900 dark:text-white font-bold text-lg hidden md:block">Inventory Management System</h2>
+            </div>
+            <div className="flex items-center gap-4">
+              <button 
+                onClick={() => setDarkMode(!darkMode)}
+                className="p-3 bg-white dark:bg-slate-800 text-blue-600 dark:text-yellow-400 rounded-2xl shadow-sm border border-blue-100 dark:border-slate-700 transition-all hover:scale-110 active:scale-90"
+              >
+                {darkMode ? <Sun size={20} /> : <Moon size={20} />}
+              </button>
+            </div>
+          </div>
+
+          <div className="p-8 max-w-7xl mx-auto space-y-10 pb-40">
+            
+            {activeTab === 'dashboard' && (
+              <div className="space-y-10 animate-in fade-in slide-in-from-bottom-4 duration-500">
+                <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+                  <div>
+                    <h1 className="text-4xl font-extrabold text-blue-900 dark:text-white tracking-tight">Ringkasan Stok</h1>
+                    <p className="text-blue-400 dark:text-slate-400 text-sm mt-1 font-medium italic">Data ketersediaan barang operasional saat ini.</p>
+                  </div>
+                  <button 
+                    onClick={() => {
+                       const formatted = inventory.map(i => ({
+                         'Nama': i.name, 'Kategori': i.category, 'Stok': i.quantity, 'Lokasi': i.location, 'Harga': i.price
+                       }));
+                       exportToExcel(formatted, "Laporan_Stok_Keseluruhan");
+                    }}
+                    className="flex items-center gap-2 bg-emerald-500 text-white px-6 py-3 rounded-2xl text-sm font-bold hover:bg-emerald-600 shadow-xl shadow-emerald-100 dark:shadow-none transition-all"
+                  >
+                    <FileSpreadsheet size={18} /> Export Laporan Stok
+                  </button>
+                </header>
+
+                {/* Kartu Statistik */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+                  <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-blue-100 dark:border-slate-800 shadow-sm flex items-center space-x-6">
+                    <div className="p-5 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 rounded-[1.5rem]"><LayoutDashboard size={32} /></div>
+                    <div>
+                      <p className="text-xs font-bold text-blue-300 dark:text-slate-500 uppercase tracking-widest">Total Unit</p>
+                      <p className="text-4xl font-bold text-blue-900 dark:text-white">{formatNumber(inventory.reduce((a, b) => a + b.quantity, 0))}</p>
+                    </div>
+                  </div>
+                  <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-blue-100 dark:border-slate-800 shadow-sm flex items-center space-x-6">
+                    <div className="p-5 bg-red-50 dark:bg-red-900/30 text-red-500 rounded-[1.5rem]"><AlertTriangle size={32} /></div>
+                    <div>
+                      <p className="text-xs font-bold text-red-300 dark:text-slate-500 uppercase tracking-widest">Stok Menipis</p>
+                      <p className="text-4xl font-bold text-red-600">{lowStockItems.length}</p>
+                    </div>
+                  </div>
+                  <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-blue-100 dark:border-slate-800 shadow-sm flex items-center space-x-6">
+                    <div className="p-5 bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 rounded-[1.5rem]"><ArrowUpRight size={32} /></div>
+                    <div>
+                      <p className="text-xs font-bold text-emerald-300 dark:text-slate-500 uppercase tracking-widest">Jenis Barang</p>
+                      <p className="text-4xl font-bold text-emerald-600">{inventory.length}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                  {/* Grafik */}
+                  <div className="bg-white dark:bg-slate-900 p-8 rounded-[3rem] border border-blue-100 dark:border-slate-800 shadow-sm">
+                    <h3 className="font-bold text-blue-900 dark:text-white mb-8 flex items-center gap-3">
+                      <div className="w-1.5 h-7 bg-blue-500 rounded-full"></div>
+                      Sebaran Kategori Stok
+                    </h3>
+                    <div className="h-72">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie
+                            data={chartData}
+                            cx="50%"
+                            cy="50%"
+                            innerRadius={70}
+                            outerRadius={100}
+                            paddingAngle={8}
+                            dataKey="value"
+                          >
+                            {chartData.map((entry, index) => (
+                              <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} stroke="none" />
+                            ))}
+                          </Pie>
+                          <Tooltip 
+                            contentStyle={{ borderRadius: '24px', border: 'none', boxShadow: '0 20px 25px -5px rgb(0 0 0 / 0.1)', background: darkMode ? '#0f172a' : '#fff', color: darkMode ? '#fff' : '#000' }} 
+                            itemStyle={{ color: darkMode ? '#3b82f6' : '#2563eb' }}
+                          />
+                          <Legend iconType="circle" />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+
+                  {/* Notifikasi Restock */}
+                  <div className="bg-white dark:bg-slate-900 p-8 rounded-[3rem] border border-blue-100 dark:border-slate-800 shadow-sm">
+                    <h3 className="font-bold text-blue-900 dark:text-white mb-8 flex items-center gap-3">
+                      <div className="w-1.5 h-7 bg-red-500 rounded-full"></div>
+                      Notifikasi Restock Segera
+                    </h3>
+                    <div className="space-y-4 max-h-[300px] overflow-y-auto pr-2 custom-scrollbar">
+                      {lowStockItems.length > 0 ? lowStockItems.map(item => (
+                        <div key={item.id} className="flex items-center justify-between p-6 bg-red-50/40 dark:bg-red-900/10 rounded-[2rem] border border-red-100 dark:border-red-900/30 group">
+                          <div className="flex items-center space-x-5">
+                            <div className="bg-red-500 text-white p-3 rounded-2xl"><AlertTriangle size={20} /></div>
+                            <div>
+                              <p className="font-bold text-blue-900 dark:text-white text-sm">{item.name}</p>
+                              <p className="text-[10px] text-red-400 font-bold uppercase tracking-widest">Sisa: {item.quantity} (Min: {item.minStock})</p>
+                            </div>
+                          </div>
+                          <button 
+                            onClick={() => { setActiveTab('inward'); setShowInModal(true); }}
+                            className="text-[10px] font-bold bg-white dark:bg-slate-800 text-red-500 px-4 py-2 rounded-xl border border-red-100 shadow-sm hover:scale-105 transition-all"
+                          >
+                            BELI
+                          </button>
+                        </div>
+                      )) : (
+                        <div className="flex flex-col items-center justify-center h-64 text-blue-200">
+                          <PackagePlus size={64} className="mb-4 opacity-10" />
+                          <p className="text-sm">Semua stok terpantau aman.</p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Tabel Inventaris Utama */}
+                <div className="bg-white dark:bg-slate-900 rounded-[3rem] border border-blue-100 dark:border-slate-800 shadow-sm overflow-hidden">
+                  <div className="p-10 border-b border-blue-50 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-6 bg-blue-50/10">
+                    <h3 className="font-bold text-blue-900 dark:text-white text-xl">Daftar Ketersediaan Barang</h3>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <select 
+                        value={filterCat}
+                        onChange={(e) => setFilterCat(e.target.value)}
+                        className="text-xs font-bold border border-blue-100 dark:border-slate-700 rounded-2xl px-5 py-3 bg-white dark:bg-slate-800 text-blue-500 outline-none focus:ring-4 focus:ring-blue-100"
+                      >
+                        <option value="all">Semua Kategori</option>
+                        {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                      <input 
+                        type="date"
+                        value={filterDate}
+                        onChange={(e) => setFilterDate(e.target.value)}
+                        className="text-xs font-bold border border-blue-100 dark:border-slate-700 rounded-2xl px-5 py-3 bg-white dark:bg-slate-800 text-blue-500 outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="bg-blue-50/30 dark:bg-slate-800/50 text-blue-300 dark:text-slate-500 uppercase text-[10px] font-bold tracking-[0.2em]">
+                          <th className="px-10 py-6">Detail Barang</th>
+                          <th className="px-10 py-6">Lokasi Rak</th>
+                          <th className="px-10 py-6 text-center">Stok</th>
+                          <th className="px-10 py-6 text-center">Harga Satuan</th>
+                          <th className="px-10 py-6 text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-blue-50 dark:divide-slate-800">
+                        {filteredInventory.map(item => (
+                          <tr key={item.id} className="hover:bg-blue-50/20 dark:hover:bg-slate-800/30 transition-colors">
+                            <td className="px-10 py-7">
+                              <div className="flex flex-col">
+                                <span className="font-bold text-blue-900 dark:text-white text-base">{item.name}</span>
+                                <span className="text-[10px] font-bold text-blue-400 dark:text-slate-500 uppercase tracking-tighter mt-1">{item.category} • {item.dateIn}</span>
+                              </div>
+                            </td>
+                            <td className="px-10 py-7 text-blue-500 dark:text-blue-400 font-medium">{item.location}</td>
+                            <td className="px-10 py-7 text-center">
+                              <div className={`inline-block px-4 py-1.5 rounded-2xl font-mono font-bold text-lg ${item.quantity <= item.minStock ? 'bg-red-50 text-red-600' : 'bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400'}`}>
+                                {item.quantity}
+                              </div>
+                            </td>
+                            <td className="px-10 py-7 text-center font-mono font-bold text-blue-900 dark:text-slate-200">Rp {formatNumber(item.price)}</td>
+                            <td className="px-10 py-7 text-right">
+                              <div className="flex justify-end gap-3">
+                                <button onClick={() => setSelectedQrItem(item)} className="p-3 text-blue-500 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-2xl transition-all" title="QR Label"><QrCode size={18} /></button>
+                                <button onClick={() => { setEditItem(item); setShowInModal(true); }} className="p-3 text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl transition-all" title="Edit"><Edit2 size={18} /></button>
+                                <button onClick={() => handleDeleteItem(item.id)} className="p-3 text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-2xl transition-all" title="Hapus"><Trash2 size={18} /></button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* View Lainnya (Barang Masuk, Barang Keluar, Thermal, dll tetap sama) */}
+            {activeTab === 'inward' && (
+              <div className="space-y-8 animate-in fade-in duration-500">
+                <header><h1 className="text-3xl font-extrabold text-blue-900 dark:text-white">Riwayat Barang Masuk</h1></header>
+                <div className="bg-white dark:bg-slate-900 rounded-[3rem] border border-blue-100 dark:border-slate-800 shadow-sm overflow-hidden">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-blue-50/50 dark:bg-slate-800/50 text-blue-300 dark:text-slate-500 uppercase text-[10px] font-bold tracking-widest">
+                      <tr><th className="px-10 py-6">Tgl Masuk</th><th className="px-10 py-6">Nama</th><th className="px-10 py-6">Vendor</th><th className="px-10 py-6 text-center">Qty</th></tr>
+                    </thead>
+                    <tbody className="divide-y divide-blue-50 dark:divide-slate-800">
+                      {inventory.map(item => (
+                        <tr key={item.id}><td className="px-10 py-6">{item.dateIn}</td><td className="px-10 py-6 font-bold">{item.name}</td><td className="px-10 py-6">{item.vendor}</td><td className="px-10 py-6 text-center">{item.quantity}</td></tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'outward' && (
+              <div className="space-y-8 animate-in fade-in duration-500">
+                <header className="flex justify-between items-end">
+                  <h1 className="text-3xl font-extrabold text-blue-900 dark:text-white">Riwayat Barang Keluar</h1>
+                  <button 
+                    onClick={() => exportToExcel(outHistory, "Laporan_Barang_Keluar")}
+                    className="flex items-center gap-2 bg-blue-600 text-white px-6 py-3 rounded-2xl text-sm font-bold hover:bg-blue-700 transition-all"
+                  >
+                    <FileSpreadsheet size={18} /> Export Excel
+                  </button>
+                </header>
+                <div className="bg-white dark:bg-slate-900 rounded-[3rem] border border-blue-100 dark:border-slate-800 shadow-sm overflow-hidden">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-blue-50/50 dark:bg-slate-800/50 text-blue-300 dark:text-slate-500 uppercase text-[10px] font-bold tracking-widest">
+                      <tr><th className="px-10 py-6">Waktu</th><th className="px-10 py-6">Barang</th><th className="px-10 py-6">Penerima</th><th className="px-10 py-6 text-center">Jumlah</th></tr>
+                    </thead>
+                    <tbody className="divide-y divide-blue-50 dark:divide-slate-800">
+                      {outHistory.map(log => (
+                        <tr key={log.id}><td className="px-10 py-6 font-medium text-blue-400">{log.dateOut}</td><td className="px-10 py-6 font-bold text-blue-900 dark:text-white">{log.name}</td><td className="px-10 py-6"><span className="bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 px-5 py-2 rounded-full text-xs font-bold">{log.recipient}</span></td><td className="px-10 py-6 text-center font-bold text-red-500">-{log.quantity}</td></tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'thermal' && (
+              <div className="space-y-10 animate-in fade-in duration-500">
+                <header className="flex justify-between items-end">
+                   <h1 className="text-3xl font-extrabold text-blue-900 dark:text-white">Kertas Thermal</h1>
+                   <button onClick={() => exportToExcel(thermalHistory, "Laporan_Thermal")} className="flex items-center gap-2 bg-emerald-500 text-white px-6 py-3 rounded-2xl text-sm font-bold hover:bg-emerald-600 transition-all"><FileSpreadsheet size={18} /> Export XLS</button>
+                </header>
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-10">
+                  <div className="bg-white dark:bg-slate-900 p-10 rounded-[3rem] border border-blue-100 dark:border-slate-800 shadow-sm h-fit">
+                    <h3 className="font-bold text-blue-900 dark:text-white mb-8 text-lg">Input Pengambilan</h3>
+                    <form onSubmit={handleAddThermal} className="space-y-6">
+                      <div><label className="text-[10px] font-bold text-blue-300 uppercase mb-2 block tracking-widest">TANGGAL</label><input type="date" name="date" required className="w-full bg-blue-50/50 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-2xl px-6 py-4 text-sm" /></div>
+                      <div><label className="text-[10px] font-bold text-blue-300 uppercase mb-2 block tracking-widest">PETUGAS</label><select name="name" required className="w-full bg-blue-50/50 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-2xl px-6 py-4 text-sm">{THERMAL_NAMES.map(n => <option key={n} value={n}>{n}</option>)}</select></div>
+                      <div><label className="text-[10px] font-bold text-blue-300 uppercase mb-2 block tracking-widest">JUMLAH (MAX 5)</label><input type="number" name="qty" min="1" max="5" defaultValue="1" required className="w-full bg-blue-50/50 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-2xl px-6 py-4 text-sm" /></div>
+                      <button type="submit" className="w-full bg-blue-600 text-white py-5 rounded-[1.5rem] font-bold text-lg hover:bg-blue-700 transition-all">Simpan Data</button>
+                    </form>
+                  </div>
+                  <div className="lg:col-span-2 bg-white dark:bg-slate-900 rounded-[3rem] border border-blue-100 dark:border-slate-800 shadow-sm overflow-hidden flex flex-col">
+                    <div className="p-8 border-b border-blue-50 dark:border-slate-800 bg-blue-50/10"><h3 className="font-bold text-blue-900 dark:text-white">Riwayat Penggunaan</h3></div>
+                    <div className="overflow-y-auto max-h-[600px]"><table className="w-full text-left text-sm">
+                      <thead className="bg-blue-50/50 dark:bg-slate-800/50 text-blue-300 dark:text-slate-500 uppercase text-[10px] font-bold tracking-widest sticky top-0"><tr><th className="px-8 py-5">Tanggal</th><th className="px-8 py-5">Nama</th><th className="px-8 py-5 text-center">Roll</th></tr></thead>
+                      <tbody className="divide-y divide-blue-50 dark:divide-slate-800">{thermalHistory.map(log => (<tr key={log.id}><td className="px-8 py-6 font-bold">{log.date}</td><td className="px-8 py-6">{log.name}</td><td className="px-8 py-6 text-center"><span className="bg-blue-50 dark:bg-blue-900/40 text-blue-600 dark:text-white px-4 py-1.5 rounded-xl font-mono font-bold">{log.qty} Roll</span></td></tr>))}</tbody>
+                    </table></div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'connection' && (
+              <div className="flex flex-col items-center justify-center min-h-[60vh] space-y-10 animate-in zoom-in-90 duration-500">
+                <div className={`p-16 rounded-[4rem] transition-all duration-1000 ${btConnected ? 'bg-emerald-100 text-emerald-600 scale-110 shadow-inner' : 'bg-blue-100 text-blue-400'}`}><Bluetooth size={120} className={btConnected ? 'animate-bounce' : ''} /></div>
+                <div className="text-center max-w-lg"><h1 className="text-4xl font-extrabold text-blue-900 dark:text-white mb-4">{btConnected ? 'Terhubung' : 'Scan Perangkat'}</h1><p className="text-blue-400 font-medium">Aktifkan bluetooth printer Anda lalu tekan tombol di bawah ini.</p></div>
+                <button onClick={() => setBtConnected(!btConnected)} className={`px-16 py-5 rounded-[2rem] font-bold text-xl shadow-2xl transition-all active:scale-95 ${btConnected ? 'bg-red-50 text-red-500' : 'bg-blue-600 text-white'}`}>{btConnected ? 'Putus Koneksi' : 'Pindai Bluetooth'}</button>
+              </div>
+            )}
+          </div>
+
+          {/* --- TOMBOL MENGAMBANG (Floating Action Buttons) --- */}
+          {/* Penukaran Posisi: Masuk di Atas, Keluar di Bawah */}
+          <div className="fixed bottom-12 right-12 z-40 flex flex-col space-y-5 items-end">
+            
+            {/* Tombol Input Barang Masuk (DI ATAS) */}
+            <button 
+              onClick={() => { setEditItem(null); setShowInModal(true); }}
+              className="group flex items-center bg-blue-600 text-white px-7 py-5 rounded-[2.5rem] shadow-3xl hover:scale-110 transition-all active:scale-95 animate-in slide-in-from-bottom-2 duration-300"
+            >
+              <span className="font-bold text-sm max-w-0 group-hover:max-w-xs overflow-hidden transition-all duration-300 whitespace-nowrap opacity-0 group-hover:opacity-100 group-hover:mr-4">
+                Input Barang Masuk
+              </span>
+              <div className="bg-white text-blue-600 p-3.5 rounded-2xl shadow-xl">
+                <PackagePlus size={24} />
+              </div>
+            </button>
+
+            {/* Tombol Input Barang Keluar (DI BAWAH) */}
+            <button 
+              onClick={() => setShowOutModal(true)}
+              className="group flex items-center bg-white dark:bg-slate-800 text-blue-600 dark:text-white px-7 py-5 rounded-[2.5rem] shadow-3xl border border-blue-100 dark:border-slate-700 hover:scale-110 transition-all active:scale-95 animate-in slide-in-from-bottom-4 duration-500"
+            >
+              <span className="font-bold text-sm max-w-0 group-hover:max-w-xs overflow-hidden transition-all duration-300 whitespace-nowrap opacity-0 group-hover:opacity-100 group-hover:mr-4">
+                Input Barang Keluar
+              </span>
+              <div className="bg-red-500 text-white p-3.5 rounded-2xl shadow-xl shadow-red-100 dark:shadow-none">
+                <PackageMinus size={24} />
+              </div>
+            </button>
+
+          </div>
+        </main>
+
+        {/* --- MODAL INPUT & EDIT --- */}
+        {showInModal && (
+          <div className="fixed inset-0 bg-blue-950/60 backdrop-blur-md flex items-center justify-center p-6 z-[100] animate-in fade-in">
+            <div className="bg-white dark:bg-slate-900 w-full max-w-3xl rounded-[3.5rem] shadow-4xl overflow-hidden flex flex-col max-h-[95vh]">
+              <div className="p-10 border-b border-blue-50 dark:border-slate-800 flex justify-between items-center bg-blue-50/30">
+                <h3 className="text-3xl font-extrabold text-blue-900 dark:text-white">{editItem ? 'Ubah Data Aset' : 'Input Stok Baru'}</h3>
+                <button onClick={() => setShowInModal(false)} className="bg-white dark:bg-slate-800 p-3 text-blue-300 hover:text-red-500 rounded-2xl shadow-sm"><X size={24}/></button>
+              </div>
+              <form onSubmit={handleSaveItem} className="p-12 grid grid-cols-2 gap-8 overflow-y-auto">
+                <div className="col-span-2"><label className="text-[10px] font-bold text-blue-300 mb-2 block tracking-widest uppercase">NAMA BARANG</label><input name="name" defaultValue={editItem?.name} required placeholder="Contoh: Laptop HP G-12" className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-lg font-bold" /></div>
+                <div><label className="text-[10px] font-bold text-blue-300 mb-2 block uppercase tracking-widest">KATEGORI</label><select name="category" defaultValue={editItem?.category} className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-base font-bold">{CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}</select></div>
+                <div><label className="text-[10px] font-bold text-blue-300 mb-2 block uppercase tracking-widest">TANGGAL MASUK</label><input type="date" name="date" defaultValue={editItem?.dateIn} required className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-base" /></div>
+                <div className="col-span-2 grid grid-cols-2 gap-6">
+                   <div><label className="text-[10px] font-bold text-blue-300 mb-2 block uppercase tracking-widest">STOK</label><input type="number" name="qty" defaultValue={editItem?.quantity} min="1" required className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-base" /></div>
+                   <div><label className="text-[10px] font-bold text-blue-300 mb-2 block uppercase tracking-widest">MIN STOK</label><input type="number" name="minStock" defaultValue={editItem?.minStock} required className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-base" /></div>
+                </div>
+                <div><label className="text-[10px] font-bold text-blue-300 mb-2 block uppercase tracking-widest">HARGA (RP)</label><input type="number" name="price" defaultValue={editItem?.price} required className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-base" /></div>
+                <div><label className="text-[10px] font-bold text-blue-300 mb-2 block uppercase tracking-widest">VENDOR & LOKASI</label><input name="vendor" defaultValue={editItem?.vendor} placeholder="Supplier" required className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-base mb-2" /><input name="location" defaultValue={editItem?.location} placeholder="Contoh: Rak B1" required className="w-full bg-blue-50/30 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 rounded-[1.5rem] px-8 py-5 text-base" /></div>
+                <button type="submit" className="col-span-2 bg-blue-600 text-white py-6 rounded-[2rem] font-bold text-2xl shadow-3xl shadow-blue-100 dark:shadow-none hover:bg-blue-700 transition-all active:scale-95">{editItem ? 'Simpan Perubahan' : 'Input ke Database Cloud'}</button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Modal QR Code */}
+        {selectedQrItem && (
+          <div className="fixed inset-0 bg-blue-950/80 backdrop-blur-2xl flex items-center justify-center p-6 z-[120]">
+            <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[4rem] shadow-4xl p-14 flex flex-col items-center animate-in zoom-in-75 duration-500">
+              <div className="w-full flex justify-between items-center mb-10"><div className="bg-blue-50 dark:bg-blue-900/30 p-4 rounded-3xl text-blue-600 dark:text-blue-400"><QrCode size={32} /></div><button onClick={() => setSelectedQrItem(null)} className="text-blue-100 hover:text-red-400"><X size={32}/></button></div>
+              <h3 className="text-3xl font-extrabold text-blue-900 dark:text-white mb-2 text-center">{selectedQrItem.name}</h3>
+              <p className="text-blue-300 dark:text-slate-500 font-bold text-[10px] tracking-[0.3em] mb-12 uppercase">ASSET DIGITAL LABEL</p>
+              <div className="bg-white p-10 border-4 border-dashed border-blue-50 dark:border-slate-800 rounded-[3rem] shadow-inner mb-12">
+                <img 
+                  src={`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(
+                    `NAMA: ${selectedQrItem.name}\n` +
+                    `JENIS: ${selectedQrItem.category}\n` +
+                    `TGL: ${selectedQrItem.dateIn}\n` +
+                    `HARGA: Rp ${formatNumber(selectedQrItem.price)}\n` +
+                    `STOK: ${selectedQrItem.quantity}\n` +
+                    `RAK: ${selectedQrItem.location}`
+                  )}`}
+                  alt="Item QR" className="w-56 h-56"
+                />
+              </div>
+              <div className="w-full grid grid-cols-2 gap-5">
+                <button onClick={() => window.open(`https://api.qrserver.com/v1/create-qr-code/?size=600x600&data=${encodeURIComponent(`Aset: ${selectedQrItem.name}`)}`, '_blank')} className="flex items-center justify-center gap-3 bg-blue-50 dark:bg-slate-800 text-blue-600 dark:text-white px-6 py-5 rounded-[1.5rem] font-bold hover:bg-blue-100 transition-all">Unduh QR</button>
+                <button onClick={() => { if (!btConnected) alert("Hubungkan printer bluetooth!"); else window.print(); }} className="flex items-center justify-center gap-3 bg-blue-600 text-white px-6 py-5 rounded-[1.5rem] font-bold hover:bg-blue-700 shadow-xl transition-all">Cetak Label</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+};
+
+export default App;
